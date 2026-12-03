@@ -9,6 +9,7 @@ use lettre::message::Mailbox;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
+use tracing::warn;
 use uuid::Uuid;
 
 use crate::{
@@ -56,7 +57,8 @@ pub(crate) async fn request(
     }
 
     let config = CONFIG.read().await.clone();
-    if reset_mail_url(&config).is_none() {
+    if let Err(reason) = reset_mail_url(&config) {
+        warn!(reason, "Password reset is unavailable");
         return Err(NurError::ServiceUnavailable(
             "Password reset is not configured.".into(),
         ));
@@ -83,16 +85,25 @@ async fn queue_request(pool: &PgPool, login: &str, job_key: &str) -> Result<(), 
     Ok(())
 }
 
-fn reset_mail_url(config: &Configuration) -> Option<String> {
-    configured_public_url().filter(|url| {
-        !url.contains('#')
-            && !config.jwt_secret.is_empty()
-            && email_two_factor_is_configured(config)
-            && config
-                .mail_user
-                .as_deref()
-                .is_some_and(|sender| sender.parse::<Mailbox>().is_ok())
-    })
+fn reset_mail_url(config: &Configuration) -> Result<String, &'static str> {
+    let url = configured_public_url()
+        .filter(|url| !url.contains('#'))
+        .ok_or("server.public_url is missing or invalid")?;
+    if config.jwt_secret.is_empty() {
+        return Err("JWT signing key is missing");
+    }
+    if !email_two_factor_is_configured(config) {
+        return Err("SMTP host, username or password is missing");
+    }
+    if !config
+        .mail_user
+        .as_deref()
+        .is_some_and(|sender| sender.parse::<Mailbox>().is_ok())
+    {
+        return Err("SMTP username must be a valid sender address");
+    }
+
+    Ok(url)
 }
 
 fn reset_token(secret: &str, generation: &str, job_key: &str) -> Result<String, NurError> {
@@ -121,7 +132,10 @@ pub async fn deliver_queued_password_reset(
     }
 
     let config = CONFIG.read().await.clone();
-    let public_url = reset_mail_url(&config).ok_or(PluginMailError::DeliveryFailed)?;
+    let public_url = reset_mail_url(&config).map_err(|reason| {
+        warn!(reason, "Password reset email delivery is unavailable");
+        PluginMailError::DeliveryFailed
+    })?;
     let (secret, generation): (String, String) = sqlx::query_as(
         "SELECT jwt_secret, password_reset_generation::text FROM configuration WHERE id = 1",
     )
