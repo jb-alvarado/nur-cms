@@ -77,6 +77,7 @@ export const useIndex = defineStore('index', {
             logo_mime_type: null,
             logo_alt: null,
             admin_language: null,
+            password_reset_enabled: false,
         } as BrandingConfiguration,
         brandingLoaded: false,
         plugins: [] as PluginMetadata[],

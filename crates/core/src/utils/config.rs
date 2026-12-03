@@ -49,6 +49,8 @@ pub struct ServerConfig {
 #[serde(deny_unknown_fields)]
 pub struct AuthenticationConfig {
     pub disable_two_factor: bool,
+    #[serde(default)]
+    pub password_reset_enabled: bool,
     pub access_token_lifetime_minutes: i64,
     pub refresh_token_lifetime_days: i64,
 }
@@ -256,6 +258,7 @@ impl Default for AppConfig {
             },
             authentication: AuthenticationConfig {
                 disable_two_factor: false,
+                password_reset_enabled: false,
                 access_token_lifetime_minutes: 15,
                 refresh_token_lifetime_days: 30,
             },
@@ -776,6 +779,21 @@ mod tests {
         let source =
             toml_edit::ser::to_string_pretty(&AppConfig::default()).unwrap() + "\nunknown = true\n";
         assert!(AppConfig::parse(Path::new("test.toml"), &source).is_err());
+    }
+
+    #[test]
+    fn password_reset_defaults_to_disabled_in_existing_configs() {
+        let config = toml_edit::ser::to_string_pretty(&AppConfig::default()).unwrap();
+        let source = config.replace("password_reset_enabled = false\n", "");
+        let parsed = AppConfig::parse(Path::new("test.toml"), &source).unwrap();
+        assert!(!parsed.authentication.password_reset_enabled);
+
+        let enabled = config.replace(
+            "password_reset_enabled = false",
+            "password_reset_enabled = true",
+        );
+        let parsed = AppConfig::parse(Path::new("test.toml"), &enabled).unwrap();
+        assert!(parsed.authentication.password_reset_enabled);
     }
 
     #[test]

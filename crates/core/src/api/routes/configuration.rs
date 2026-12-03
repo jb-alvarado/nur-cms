@@ -27,7 +27,11 @@ const DISABLEABLE_FEATURES: &[&str] = &["comments"];
 pub async fn branding_config_select(
     State((pool, _)): State<(PgPool, Sender<String>)>,
 ) -> Result<Json<BrandingConfiguration>, NurError> {
-    Ok(Json(handles::select_branding_configuration(&pool).await?))
+    let mut branding = handles::select_branding_configuration(&pool).await?;
+    branding.password_reset_enabled = crate::config::settings()
+        .authentication
+        .password_reset_enabled;
+    Ok(Json(branding))
 }
 
 pub async fn cms_config_select(

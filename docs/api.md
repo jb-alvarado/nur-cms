@@ -175,6 +175,28 @@ endpoint immediately returns an access and refresh token:
 }
 ```
 
+### Password recovery
+
+The login page accepts a username or email address at `POST /auth/forgot-password`
+with a JSON body containing `login`. The endpoint returns `204` for known and
+unknown accounts, including requests within the two-minute account cooldown.
+Enable `authentication.password_reset_enabled` (default `false`) and configure
+`server.public_url` and the CMS SMTP settings to enable delivery. Both endpoints
+return `404` while password recovery is disabled. Links
+use the configured URL and carry a one-time token in the URL fragment. The API
+queues the request before responding. The worker looks up the account, applies
+the cooldown and retries delivery across CMS restarts while the link is valid.
+Rotating the JWT signing key invalidates outstanding reset links.
+
+Send the `token` and new `password` as JSON to `POST /auth/reset-password`. A token
+expires after 30 minutes. Requesting another link leaves earlier links valid
+until their own expiration. Successful confirmation returns `204` and
+revokes existing access tokens, refresh tokens and reset links for the account.
+The same revocation applies to password changes from the admin UI and CLI.
+If the optional bearer token belongs to the account that was reset, the response includes
+`X-Password-Reset-Sign-Out: 1` so the admin UI can clear that session. The user
+signs in again through the usual login and verification flow.
+
 ### `POST /auth/verify`
 
 Public. Completes a previously initiated 2FA login.

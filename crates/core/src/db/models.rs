@@ -156,6 +156,9 @@ pub struct BrandingConfiguration {
     pub logo_mime_type: Option<String>,
     pub logo_alt: Option<String>,
     pub admin_language: Option<String>,
+    #[serde(default)]
+    #[sqlx(default)]
+    pub password_reset_enabled: bool,
 }
 
 impl Default for BrandingConfiguration {
@@ -166,6 +169,7 @@ impl Default for BrandingConfiguration {
             logo_mime_type: None,
             logo_alt: None,
             admin_language: None,
+            password_reset_enabled: false,
         }
     }
 }

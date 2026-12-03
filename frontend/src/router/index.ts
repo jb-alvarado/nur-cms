@@ -17,6 +17,18 @@ const router = createRouter({
             meta: { public: true, showMenu: false },
         },
         {
+            path: '/forgot-password',
+            name: 'forgot-password',
+            component: () => import('@/views/PasswordResetView.vue'),
+            meta: { public: true, showMenu: false },
+        },
+        {
+            path: '/reset-password',
+            name: 'reset-password',
+            component: () => import('@/views/PasswordResetView.vue'),
+            meta: { public: true, showMenu: false },
+        },
+        {
             path: '/',
             name: 'home',
             component: HomeView,
@@ -134,6 +146,14 @@ router.beforeEach(async (to, from) => {
     // startup. Retry it on navigation until one request succeeds.
     await store.selectBranding()
 
+    if (
+        store.brandingLoaded &&
+        !store.branding.password_reset_enabled &&
+        (to.name === 'forgot-password' || to.name === 'reset-password')
+    ) {
+        return { name: 'login' }
+    }
+
     // A successful password check starts the 2FA flow without issuing tokens.
     // Do not inspect tokens here: that would clear verificationPending because
     // there is deliberately no access or refresh token yet.
@@ -187,7 +207,7 @@ router.beforeEach(async (to, from) => {
         }
     }
 
-    if (auth.isLogin && isPublicRoute && to.name !== '404') {
+    if (auth.isLogin && isPublicRoute && to.name !== '404' && to.name !== 'reset-password') {
         return { name: 'home' }
     }
 

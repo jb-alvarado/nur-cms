@@ -345,6 +345,18 @@ export default {
         status: 'Status',
         deleteConfirm: 'Möchten Sie diesen Kommentar wirklich löschen?',
     },
+    passwordReset: {
+        forgot: 'Passwort vergessen?',
+        title: 'Passwort zurücksetzen',
+        send: 'Link anfordern',
+        sent: 'Wenn ein passendes Konto existiert, erhältst du einen Link per E-Mail.',
+        updated: 'Dein Passwort wurde geändert. Du kannst dich jetzt anmelden.',
+        invalidLink: 'Dieser Link ist ungültig oder abgelaufen.',
+        unavailable: 'Die Passwortwiederherstellung ist derzeit nicht verfügbar.',
+        rateLimited: 'Zu viele Anfragen. Versuche es in einer Minute erneut.',
+        passwordLength: 'Das Passwort muss 1 bis 1024 Bytes lang sein.',
+        back: 'Zurück zur Anmeldung',
+    },
     user: {
         title: 'Benutzer-Konfiguration',
         add: 'Benutzer hinzufügen',

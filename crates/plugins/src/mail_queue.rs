@@ -15,7 +15,9 @@ use nur_core::{
     db::models::MailTarget,
     mail::{
         client::{Msg, message},
-        queue::COMMENT_NOTIFICATION_TARGET,
+        queue::{
+            COMMENT_NOTIFICATION_TARGET, PASSWORD_RESET_TARGET, deliver_queued_password_reset,
+        },
     },
 };
 
@@ -64,6 +66,7 @@ async fn tick(
     let key: String = row.try_get("job_key")?;
     let attempt: i32 = row.try_get("attempts")?;
     let claim_token: String = row.try_get("lease_token")?;
+    let target: String = row.try_get("target")?;
     let permitted = targets
         .iter()
         .find(|(id, _)| *id == source)
@@ -82,6 +85,20 @@ async fn tick(
     };
     if state != "sent" {
         warn!(%source, attempt, state, "plugin mail queue delivery unsuccessful");
+    }
+    if source == "cms" && target == PASSWORD_RESET_TARGET && state != "pending" {
+        let removed = sqlx::query(
+            "DELETE FROM public.mail_queue q
+             WHERE q.source = 'cms' AND q.job_key = $1 AND q.claim_token = $2::text::uuid
+               AND NOT EXISTS (SELECT 1 FROM auth_password_resets r WHERE r.mail_job_key = q.job_key)",
+        )
+        .bind(&key)
+        .bind(&claim_token)
+        .execute(pool)
+        .await?;
+        if removed.rows_affected() != 0 {
+            return Ok(true);
+        }
     }
     finish(pool, &source, &key, &claim_token, attempt, state).await?;
 
@@ -190,6 +207,11 @@ async fn deliver(
         row.try_get::<String, _>(column)
             .map_err(|_| PluginMailError::InvalidMessage)
     };
+    let source = text("source")?;
+    if source == "cms" && target == PASSWORD_RESET_TARGET {
+        return deliver_queued_password_reset(pool, &text("job_key")?).await;
+    }
+
     let message = MailRequest {
         reply_to: text("reply_to")?,
         name: text("sender_name")?,
@@ -198,7 +220,6 @@ async fn deliver(
             .map_err(|_| PluginMailError::InvalidMessage)?,
         text: text("body")?,
     };
-    let source: String = text("source")?;
     if source == "cms" && target == COMMENT_NOTIFICATION_TARGET {
         return deliver_comment_notification(message).await;
     }

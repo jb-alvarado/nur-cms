@@ -1,4 +1,5 @@
-use sqlx::{Postgres, QueryBuilder, postgres::PgPool};
+use argon2::{Argon2, PasswordHasher};
+use sqlx::{PgConnection, Postgres, QueryBuilder, postgres::PgPool};
 
 #[cfg(debug_assertions)]
 use tracing::debug;
@@ -103,7 +104,78 @@ pub async fn update_auth_user(pool: &PgPool, id: i32, user: &AuthUser) -> Result
     }
 
     update_record(&mut *transaction, &Table::AuthUsers, id, user).await?;
+    if !user.password.is_empty() {
+        revoke_password_credentials(&mut transaction, id).await?;
+    }
     transaction.commit().await?;
+
+    Ok(())
+}
+
+pub(crate) async fn hash_new_password(password: String) -> Result<String, NurError> {
+    validate_password(&password, true)?;
+
+    tokio::task::spawn_blocking(move || {
+        Argon2::default()
+            .hash_password(password.as_bytes())
+            .map(|hash| hash.to_string())
+            .map_err(|_| NurError::InternalServerError)
+    })
+    .await?
+}
+
+pub(crate) async fn set_password(
+    pool: &PgPool,
+    user_id: i32,
+    password: String,
+) -> Result<(), NurError> {
+    let password_hash = hash_new_password(password).await?;
+    let mut transaction = pool.begin().await?;
+    if !replace_password_on(&mut transaction, user_id, &password_hash).await? {
+        return Err(NurError::NotFound);
+    }
+    transaction.commit().await?;
+
+    Ok(())
+}
+
+pub(crate) async fn replace_password_on(
+    connection: &mut PgConnection,
+    user_id: i32,
+    password_hash: &str,
+) -> Result<bool, sqlx::Error> {
+    let result = sqlx::query(
+        "UPDATE auth_users SET password = $1, updated_at = clock_timestamp() WHERE id = $2",
+    )
+    .bind(password_hash)
+    .bind(user_id)
+    .execute(&mut *connection)
+    .await?;
+    if result.rows_affected() != 1 {
+        return Ok(false);
+    }
+
+    revoke_password_credentials(connection, user_id).await?;
+
+    Ok(true)
+}
+
+async fn revoke_password_credentials(
+    connection: &mut PgConnection,
+    user_id: i32,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE auth_users SET session_version = session_version + 1 WHERE id = $1")
+        .bind(user_id)
+        .execute(&mut *connection)
+        .await?;
+    sqlx::query("DELETE FROM auth_password_resets WHERE user_id = $1")
+        .bind(user_id)
+        .execute(&mut *connection)
+        .await?;
+    sqlx::query("DELETE FROM auth_refresh_tokens WHERE user_id = $1")
+        .bind(user_id)
+        .execute(connection)
+        .await?;
 
     Ok(())
 }
@@ -242,10 +314,22 @@ pub async fn select_auth_user_for_login(
 
 #[cfg(test)]
 mod tests {
+    use argon2::{Argon2, PasswordVerifier, password_hash::phc::PasswordHash};
+    use sha2::{Digest, Sha256};
     use sqlx::PgPool;
+    use uuid::Uuid;
 
-    use super::{insert_auth_user, update_auth_user, validate_password};
-    use crate::{db::models::AuthUser, utils::errors::NurError};
+    use super::{insert_auth_user, set_password, update_auth_user, validate_password};
+    use crate::{
+        db::{
+            handles::{
+                RefreshRotation, access_session_is_current, insert_refresh_token,
+                rotate_refresh_token,
+            },
+            models::{AuthUser, Role},
+        },
+        utils::errors::NurError,
+    };
 
     const MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
 
@@ -269,6 +353,151 @@ mod tests {
         );
 
         insert_auth_user(pool, &user).await
+    }
+
+    #[sqlx::test(migrator = "MIGRATOR")]
+    async fn password_changes_revoke_access_and_refresh_with_current_2fa_identity(pool: PgPool) {
+        let id = insert_user(&pool, "Alice", "alice@example.org")
+            .await
+            .unwrap();
+        let hash: String = sqlx::query_scalar("SELECT password FROM auth_users WHERE id = $1")
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let fingerprint = Sha256::digest(hash.as_bytes()).into();
+        let jti = Uuid::new_v4().to_string();
+
+        assert!(
+            access_session_is_current(&pool, id, 0, &Role::User)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !access_session_is_current(&pool, id, 0, &Role::Admin)
+                .await
+                .unwrap()
+        );
+        assert!(matches!(
+            insert_refresh_token(
+                &pool,
+                &jti,
+                id,
+                &fingerprint,
+                Some("previous@example.org"),
+                300,
+                100
+            )
+            .await,
+            Err(NurError::Unauthorized)
+        ));
+        let (role, version) = insert_refresh_token(
+            &pool,
+            &jti,
+            id,
+            &fingerprint,
+            Some("alice@example.org"),
+            300,
+            100,
+        )
+        .await
+        .unwrap();
+        assert_eq!((role, version), (Role::User, 0));
+
+        let profile_edit = AuthUser {
+            first_name: "New name".into(),
+            ..Default::default()
+        };
+        update_auth_user(&pool, id, &profile_edit).await.unwrap();
+        assert!(
+            access_session_is_current(&pool, id, version, &Role::User)
+                .await
+                .unwrap()
+        );
+
+        let password_edit = AuthUser {
+            password: "new-password".into(),
+            ..Default::default()
+        };
+        update_auth_user(&pool, id, &password_edit).await.unwrap();
+        assert!(
+            !access_session_is_current(&pool, id, version, &Role::User)
+                .await
+                .unwrap()
+        );
+        assert!(
+            access_session_is_current(&pool, id, version + 1, &Role::User)
+                .await
+                .unwrap()
+        );
+        let new_jti = Uuid::new_v4().to_string();
+        assert_eq!(
+            rotate_refresh_token(&pool, &jti, &new_jti, id, 400, 150)
+                .await
+                .unwrap(),
+            RefreshRotation::Invalid
+        );
+    }
+
+    #[sqlx::test(migrator = "MIGRATOR")]
+    async fn cli_password_change_hashes_password_and_revokes_recovery_links_and_sessions(
+        pool: PgPool,
+    ) {
+        let id = insert_user(&pool, "Alice", "alice@example.org")
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO auth_password_resets (user_id, token_hash, account_updated_at)
+                     SELECT id, $2, updated_at FROM auth_users WHERE id = $1",
+        )
+        .bind(id)
+        .bind([1u8; 32].as_slice())
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO auth_refresh_tokens (jti, family_id, user_id, expires_at, created_at)
+                     SELECT token, token, $1, 200, 100 FROM (SELECT gen_random_uuid() AS token) AS fixture")
+            .bind(id).execute(&pool).await.unwrap();
+
+        assert!(matches!(
+            set_password(&pool, id, String::new()).await,
+            Err(NurError::BadRequest(_))
+        ));
+        set_password(&pool, id, "new-password".into())
+            .await
+            .unwrap();
+
+        let (username, email, hash): (String, String, String) =
+            sqlx::query_as("SELECT username, email, password FROM auth_users WHERE id = $1")
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            (username.as_str(), email.as_str()),
+            ("Alice", "alice@example.org")
+        );
+        let hash = PasswordHash::new(&hash).unwrap();
+        assert!(
+            Argon2::default()
+                .verify_password(b"new-password", &hash)
+                .is_ok()
+        );
+        assert!(
+            Argon2::default()
+                .verify_password(b"password", &hash)
+                .is_err()
+        );
+
+        let has_credentials: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM auth_password_resets WHERE user_id = $1)
+                 OR EXISTS (SELECT 1 FROM auth_refresh_tokens WHERE user_id = $1)",
+        )
+        .bind(id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(!has_credentials);
     }
 
     #[sqlx::test(migrator = "MIGRATOR")]

@@ -22,6 +22,13 @@ pub struct Args {
     #[clap(short, long, help = "Add user with role")]
     pub add_user: bool,
 
+    #[clap(
+        long,
+        conflicts_with_all = ["add_user", "import_markdown"],
+        help = "Select an existing user and set a new password"
+    )]
+    pub set_password: bool,
+
     #[clap(short, long, help = "Import Markdown files from given path")]
     pub import_markdown: Option<PathBuf>,
 
@@ -60,4 +67,62 @@ pub async fn add_user(pool: &Pool<Postgres>) -> Result<(), NurError> {
     handles::insert_auth_user(pool, &user).await?;
 
     Ok(())
+}
+
+pub async fn set_password(pool: &Pool<Postgres>) -> Result<(), NurError> {
+    let users: Vec<(i32, String)> =
+        sqlx::query_as("SELECT id, username FROM auth_users ORDER BY lower(username), id")
+            .fetch_all(pool)
+            .await?;
+    if users.is_empty() {
+        return Err(NurError::BadRequest("No users exist.".into()));
+    }
+
+    let options = users
+        .iter()
+        .map(|(_, username)| terminal_username(username))
+        .collect();
+    let (selected, password) = tokio::task::spawn_blocking(move || {
+        let selected = Select::new("Select a user:", options).raw_prompt()?;
+        let password = Password::new("New password:")
+            .with_display_mode(PasswordDisplayMode::Masked)
+            .with_custom_confirmation_message("Confirm new password:")
+            .prompt()?;
+        Ok::<_, NurError>((selected, password))
+    })
+    .await??;
+
+    handles::set_password(pool, users[selected.index].0, password).await?;
+    println!("Password updated for {}.", selected.value);
+
+    Ok(())
+}
+
+fn terminal_username(username: &str) -> String {
+    let mut label = String::new();
+    for character in username.chars() {
+        if character.is_control()
+            || matches!(
+                character,
+                '\\' | '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+            )
+        {
+            label.extend(character.escape_default());
+        } else {
+            label.push(character);
+        }
+    }
+    label
+}
+
+#[cfg(test)]
+mod tests {
+    use super::terminal_username;
+
+    #[test]
+    fn terminal_username_preserves_visible_text_and_escapes_control_characters() {
+        assert_eq!(terminal_username("Jörg"), "Jörg");
+        assert_eq!(terminal_username("one\ntwo\u{1b}"), "one\\ntwo\\u{1b}");
+        assert_eq!(terminal_username("name\u{202e}"), "name\\u{202e}");
+    }
 }

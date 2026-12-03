@@ -11,6 +11,7 @@ use lettre::message::Mailbox;
 use rand::RngExt;
 use real::RealIp;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use sqlx::postgres::PgPool;
 use tokio::{sync::Mutex, task};
 use tracing::{error, info, warn};
@@ -32,7 +33,7 @@ use crate::{
 // An email may contain 255 Unicode characters, each occupying up to four bytes.
 const MAX_LOGIN_IDENTIFIER_BYTES: usize = 255 * 4;
 
-fn valid_login_identifier(value: &str) -> bool {
+pub(crate) fn valid_login_identifier(value: &str) -> bool {
     !value.is_empty() && value.len() <= MAX_LOGIN_IDENTIFIER_BYTES
 }
 
@@ -43,6 +44,8 @@ pub struct Claims {
     pub token_type: TokenType,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jti: Option<String>,
+    #[serde(default)]
+    pub session_version: i64,
     iat: i64,
     exp: i64,
 }
@@ -62,6 +65,7 @@ impl Claims {
             role,
             token_type: TokenType::Access,
             jti: None,
+            session_version: 0,
             iat: now.as_second(),
             exp: (now + SignedDuration::from_mins(*ACCESS_LIFETIME_MINUTES)).as_second(),
         }
@@ -74,6 +78,7 @@ impl Claims {
             role,
             token_type: TokenType::Refresh,
             jti: Some(jti),
+            session_version: 0,
             iat: now.as_second(),
             exp: (now + SignedDuration::from_hours(24 * *REFRESH_LIFETIME)).as_second(),
         }
@@ -97,13 +102,13 @@ pub struct TokenRefreshRequest {
     pub refresh: String,
 }
 
-#[derive(Clone, Debug)]
 pub struct VerificationCode {
     pub code: String,
     pub user_id: i32,
-    pub role: Role,
+    email: String,
     pub created_at: Timestamp,
     pub failed_attempts: u8,
+    password_fingerprint: [u8; 32],
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -123,7 +128,7 @@ static DUMMY_PASSWORD_HASH: LazyLock<String> = LazyLock::new(|| {
         .to_string()
 });
 
-fn email_two_factor_is_configured(config: &Configuration) -> bool {
+pub(crate) fn email_two_factor_is_configured(config: &Configuration) -> bool {
     [
         config.mail_smtp.as_deref(),
         config.mail_user.as_deref(),
@@ -182,21 +187,30 @@ pub async fn decode_refresh_jwt(token: &str) -> Result<Claims, NurError> {
     decode_jwt_with_type(token, TokenType::Refresh).await
 }
 
-async fn issue_token_pair(pool: &PgPool, user_id: i32, role: Role) -> Result<TokenPair, NurError> {
+async fn issue_token_pair(
+    pool: &PgPool,
+    user_id: i32,
+    password_fingerprint: &[u8; 32],
+    verification_email: Option<&str>,
+) -> Result<TokenPair, NurError> {
     let jti = Uuid::new_v4().to_string();
-    let access = encode_jwt(Claims::access(user_id, role.clone())).await?;
-    let refresh_claims = Claims::refresh(user_id, role, jti.clone());
+    let mut refresh_claims = Claims::refresh(user_id, Role::Guest, jti.clone());
     let expires_at = refresh_claims.exp;
-    let refresh = encode_jwt(refresh_claims).await?;
-    handles::insert_refresh_token(
+    let (role, session_version) = handles::insert_refresh_token(
         pool,
         &jti,
-        &jti,
         user_id,
+        password_fingerprint,
+        verification_email,
         expires_at,
         Timestamp::now().as_second(),
     )
     .await?;
+    let mut access_claims = Claims::access(user_id, role.clone());
+    access_claims.session_version = session_version;
+    refresh_claims.role = role;
+    let access = encode_jwt(access_claims).await?;
+    let refresh = encode_jwt(refresh_claims).await?;
 
     Ok(TokenPair { access, refresh })
 }
@@ -211,8 +225,7 @@ async fn rotate_token_pair(
         return Ok(None);
     };
     let new_jti = Uuid::new_v4().to_string();
-    let access = encode_jwt(Claims::access(user_id, role.clone())).await?;
-    let refresh_claims = Claims::refresh(user_id, role, new_jti.clone());
+    let refresh_claims = Claims::refresh(user_id, role.clone(), new_jti.clone());
     let expires_at = refresh_claims.exp;
     let refresh = encode_jwt(refresh_claims).await?;
     let rotation = handles::rotate_refresh_token(
@@ -225,7 +238,14 @@ async fn rotate_token_pair(
     )
     .await?;
 
-    Ok((rotation == handles::RefreshRotation::Rotated).then_some(TokenPair { access, refresh }))
+    let handles::RefreshRotation::Rotated(session_version) = rotation else {
+        return Ok(None);
+    };
+    let mut access_claims = Claims::access(user_id, role);
+    access_claims.session_version = session_version;
+    let access = encode_jwt(access_claims).await?;
+
+    Ok(Some(TokenPair { access, refresh }))
 }
 
 pub async fn login(
@@ -265,6 +285,7 @@ pub async fn login(
 
             let pass_hash = user.password.unwrap_or_default().clone();
             let cred_password = password.clone();
+            let password_fingerprint = Sha256::digest(pass_hash.as_bytes()).into();
 
             user.password = None;
 
@@ -320,9 +341,10 @@ pub async fn login(
                     let verification_entry = VerificationCode {
                         code: verification_code.clone(),
                         user_id,
-                        role: role.name.clone(),
+                        email: email.clone(),
                         created_at: Timestamp::now(),
                         failed_attempts: 0,
+                        password_fingerprint,
                     };
 
                     VERIFICATION_CODES
@@ -387,7 +409,7 @@ pub async fn login(
                     );
                 }
 
-                let tokens = issue_token_pair(&pool, user_id, role.name.clone()).await?;
+                let tokens = issue_token_pair(&pool, user_id, &password_fingerprint, None).await?;
                 handles::update_last_login(&pool, user_id).await?;
 
                 info!("{ip} User {username} login, with role: {}", role.name);
@@ -483,17 +505,18 @@ pub async fn verify(
     match verification_data {
         Some(verification) => {
             let user_id = verification.user_id;
-            let role = verification.role;
-
-            let tokens = issue_token_pair(&pool, user_id, role.clone()).await?;
+            let tokens = issue_token_pair(
+                &pool,
+                user_id,
+                &verification.password_fingerprint,
+                Some(&verification.email),
+            )
+            .await?;
 
             // Update last_login
             handles::update_last_login(&pool, user_id).await?;
 
-            info!(
-                "{ip} User {username} verified successfully, with role: {}",
-                role
-            );
+            info!("{ip} User {username} verified successfully");
 
             Ok((
                 StatusCode::OK,
@@ -627,6 +650,8 @@ fn mail_body(verification_code: &str, add_name: &str) -> String {
 mod tests {
     use super::*;
 
+    const MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
+
     #[test]
     fn login_accepts_the_full_stored_identifier_length() {
         assert!(valid_login_identifier(&"é".repeat(150)));
@@ -654,6 +679,46 @@ mod tests {
         }
 
         result
+    }
+
+    #[sqlx::test(migrator = "MIGRATOR")]
+    async fn verification_uses_current_role_and_access_is_revoked_after_password_change(
+        pool: PgPool,
+    ) {
+        let id: i32 = sqlx::query_scalar(
+            "INSERT INTO auth_users (email, username, first_name, last_name, password, role_id)
+             VALUES ('test@example.org', 'tester', 'Test', 'User', 'fixture-hash', 1) RETURNING id",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let password_fingerprint = Sha256::digest(b"fixture-hash").into();
+        sqlx::query("UPDATE auth_users SET role_id = 3 WHERE id = $1")
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        with_test_jwt_secret("test-session-secret", async {
+            let tokens =
+                issue_token_pair(&pool, id, &password_fingerprint, Some("test@example.org"))
+                    .await
+                    .unwrap();
+            let mut request = axum::extract::Request::builder()
+                .header("authorization", format!("Bearer {}", tokens.access))
+                .extension(pool.clone())
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let roles = crate::extract(&mut request).await.unwrap();
+            assert!(roles.contains(&Role::User));
+            assert!(!roles.contains(&Role::Admin));
+
+            handles::set_password(&pool, id, "new-password".into())
+                .await
+                .unwrap();
+            assert!(crate::extract(&mut request).await.is_err());
+        })
+        .await;
     }
 
     #[tokio::test]
@@ -811,14 +876,15 @@ mod tests {
         let code = VerificationCode {
             code: "1234567".to_string(),
             user_id: 42,
-            role: Role::Author,
+            email: "user@example.org".into(),
             created_at: now,
             failed_attempts: 0,
+            password_fingerprint: [0; 32],
         };
 
         assert_eq!(code.code, "1234567");
         assert_eq!(code.user_id, 42);
-        assert_eq!(code.role, Role::Author);
+        assert_eq!(code.email, "user@example.org");
         assert_eq!(code.created_at, now);
         assert_eq!(code.failed_attempts, 0);
     }
@@ -829,9 +895,10 @@ mod tests {
         let code = VerificationCode {
             code: "1234567".to_string(),
             user_id: 42,
-            role: Role::Author,
+            email: "user@example.org".into(),
             created_at: now,
             failed_attempts: 0,
+            password_fingerprint: [0; 32],
         };
 
         let elapsed = Timestamp::now() - code.created_at;
@@ -844,9 +911,10 @@ mod tests {
         let code = VerificationCode {
             code: "1234567".to_string(),
             user_id: 42,
-            role: Role::Author,
+            email: "user@example.org".into(),
             created_at: far_past,
             failed_attempts: 0,
+            password_fingerprint: [0; 32],
         };
 
         let elapsed = Timestamp::now() - code.created_at;

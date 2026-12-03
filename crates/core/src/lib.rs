@@ -145,6 +145,15 @@ pub async fn extract(req: &mut Request) -> Result<HashSet<Role>, AuthorizationEr
 
     match decode_jwt(token).await {
         Ok(t) => {
+            let pool = req.extensions().get::<PgPool>().ok_or(AuthorizationError)?;
+            match handles::access_session_is_current(pool, t.id, t.session_version, &t.role).await {
+                Ok(true) => {}
+                Ok(false) => return Err(AuthorizationError),
+                Err(error) => {
+                    error!(%error, "Failed to verify access session");
+                    return Err(AuthorizationError);
+                }
+            }
             let mut authorities = HashSet::with_capacity(1);
             authorities.insert(t.role);
             req.extensions_mut().insert(AuthUserMeta::new(t.id));
@@ -192,6 +201,8 @@ pub fn router_entries() -> (AuthRouter, ApiRouter) {
         .route("/refresh", post(refresh))
         .route("/logout", post(logout))
         .route("/verify", post(verify))
+        .route("/forgot-password", post(api::password_reset::request))
+        .route("/reset-password", post(api::password_reset::confirm))
         .layer(DefaultBodyLimit::max(16 * 1024));
 
     let upload_routes = Router::new()

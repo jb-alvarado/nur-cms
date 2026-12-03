@@ -117,6 +117,13 @@ async function login() {
                     </div>
                 </div>
             </form>
+            <RouterLink
+                v-if="store.branding.password_reset_enabled"
+                :to="{ name: 'forgot-password' }"
+                class="link mt-4"
+            >
+                {{ $t('passwordReset.forgot') }}
+            </RouterLink>
         </div>
     </div>
 </template>

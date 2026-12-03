@@ -45,7 +45,11 @@ use nur_core::{
         SseAuthState,
         routes::{generate_uuid, sse_handler},
     },
-    utils::{cmd_args::add_user, errors::NurError, importer},
+    utils::{
+        cmd_args::{add_user, set_password},
+        errors::NurError,
+        importer,
+    },
 };
 use nur_plugins::PluginManager;
 
@@ -204,6 +208,11 @@ async fn main() -> Result<(), NurError> {
 
     let pool = init_db().await?;
 
+    if args.core.set_password {
+        set_password(&pool).await?;
+        return Ok(());
+    }
+
     {
         let config = handles::select_configuration(&pool).await?;
         let mut cfg = CONFIG.write().await;
@@ -293,6 +302,7 @@ async fn main() -> Result<(), NurError> {
         ))
         .layer(middleware::from_fn(resolve_real_ip))
         .layer(middleware::from_fn(log_middleware))
+        .layer(axum::Extension(pool.clone()))
         .layer(GrantsLayer::with_extractor(extract))
         .layer(middleware::from_fn(rate_limit));
 

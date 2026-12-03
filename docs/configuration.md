@@ -100,6 +100,22 @@ They are intentionally excluded from TOML and from `.env` imports.
 The server loads `.env` from its current directory at startup so these switches
 remain available during local development.
 
+## Password recovery
+
+Run the following command on the CMS host using the instance's configuration
+file. Select an existing username and enter the new password twice. The prompt masks
+both entries. The command works without a CMS login and does not require SMTP.
+
+```console
+nur-cms --config /etc/nur-cms/nur-cms.toml --set-password
+```
+
+Self-service password recovery is disabled by default. To show “Forgot
+password?” on the login screen and enable the email reset endpoints, add
+`password_reset_enabled = true` to the existing `[authentication]` section and
+restart the CMS. Email recovery also needs `server.public_url` and working SMTP
+settings. See the [password recovery API](api.md#password-recovery).
+
 ## Public entry cache
 
 Public content entry, list, and facet responses are cached in memory. The cache

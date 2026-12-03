@@ -342,6 +342,18 @@ export default {
         status: 'Status',
         deleteConfirm: 'Are you sure you want to delete this comment?',
     },
+    passwordReset: {
+        forgot: 'Forgot password?',
+        title: 'Reset password',
+        send: 'Send reset link',
+        sent: 'If an account matches, you will receive a reset link by email.',
+        updated: 'Your password has been updated. You can now sign in.',
+        invalidLink: 'This reset link is invalid or expired.',
+        unavailable: 'Password reset is temporarily unavailable.',
+        rateLimited: 'Too many requests. Try again in a minute.',
+        passwordLength: 'Use a password of 1–1024 bytes.',
+        back: 'Back to sign in',
+    },
     user: {
         title: 'User Configuration',
         add: 'Add User',

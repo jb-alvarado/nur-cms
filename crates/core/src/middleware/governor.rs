@@ -26,9 +26,8 @@ fn map_method(m: Method) -> HttpMethod {
 
 /// Applies request rate limiting based on client IP, path and HTTP method.
 ///
-/// Authenticated users with a positive id bypass this check. Unauthenticated
-/// requests are allowed only if `lazy_limit` permits the request; otherwise a
-/// `TooManyRequests` error is returned.
+/// Password recovery and requests without an authenticated user are subject to
+/// the same client rate limits.
 pub async fn rate_limit(req: Request<Body>, next: Next) -> Result<Response<Body>, NurError> {
     let ip_ext = match req.extensions().get::<RealIp>() {
         Some(ip) => ip,
@@ -43,7 +42,11 @@ pub async fn rate_limit(req: Request<Body>, next: Next) -> Result<Response<Body>
     let ip_str = ip_ext.ip().to_string();
     let path = req.uri().path().to_string();
 
-    if auth.is_some_and(|a| a.id > 0)
+    let password_recovery = matches!(
+        path.as_str(),
+        "/auth/forgot-password" | "/auth/reset-password"
+    );
+    if (!password_recovery && auth.is_some_and(|a| a.id > 0))
         || lazy_limit::limit_override!(&ip_str, &path, map_method(method)).await
     {
         let response = next.run(req).await;

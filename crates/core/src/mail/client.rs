@@ -1,15 +1,22 @@
+use std::future::Future;
+
 use html_parser::Dom;
 use lettre::{
     AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor,
     message::{Attachment, Mailbox, MultiPart, SinglePart, header},
-    transport::smtp::authentication::Credentials,
+    transport::smtp::{Error as SmtpError, authentication::Credentials},
 };
 use serde::{Deserialize, Serialize};
 use tokio::time::Duration;
 use tracing::error;
 use voca_rs::Voca;
 
-use crate::{CONFIG, db::models::MailTarget, utils::errors::NurError};
+use crate::{
+    CONFIG,
+    db::models::{Configuration, MailTarget},
+    mail::service::PluginMailError,
+    utils::errors::NurError,
+};
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Msg {
@@ -79,26 +86,70 @@ fn reply_to_mailbox(name: String, mail: &str) -> Result<Mailbox, NurError> {
 
 pub async fn send(message: Message) -> Result<(), NurError> {
     let config = CONFIG.read().await.clone();
-    let credentials = Credentials::new(
-        config.mail_user.clone().unwrap_or_default(),
-        config.mail_password.clone().unwrap_or_default(),
-    );
-
-    // create transporter based on starttls configuration
-    let transporter = if config.mail_starttls {
-        AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(&config.mail_smtp.unwrap_or_default())
-    } else {
-        AsyncSmtpTransport::<Tokio1Executor>::relay(&config.mail_smtp.unwrap_or_default())
-    };
-
-    let mailer = transporter?
-        .credentials(credentials)
-        .timeout(Some(Duration::new(4, 0)))
-        .build();
-
-    mailer.send(message.clone()).await?;
+    smtp_transport(config)?.send(message).await?;
 
     Ok(())
+}
+
+fn smtp_transport(config: Configuration) -> Result<AsyncSmtpTransport<Tokio1Executor>, SmtpError> {
+    let credentials = Credentials::new(
+        config.mail_user.unwrap_or_default(),
+        config.mail_password.unwrap_or_default(),
+    );
+    let host = config.mail_smtp.unwrap_or_default();
+    let transporter = if config.mail_starttls {
+        AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(&host)
+    } else {
+        AsyncSmtpTransport::<Tokio1Executor>::relay(&host)
+    };
+
+    Ok(transporter?
+        .credentials(credentials)
+        .timeout(Some(Duration::from_secs(4)))
+        .build())
+}
+
+pub(crate) async fn message_with_retry(msg: Msg) -> Result<(), PluginMailError> {
+    let config = CONFIG.read().await.clone();
+    let sender = config.mail_user.clone().unwrap_or_default();
+    let mail =
+        build_message(msg, sender, Vec::new()).map_err(|_| PluginMailError::InvalidMessage)?;
+    let transport = smtp_transport(config).map_err(|_| PluginMailError::DeliveryFailed)?;
+
+    // Reuse the same message and token after transient SMTP or network errors.
+    retry_delivery(
+        || transport.send(mail.clone()),
+        |error: &SmtpError| !error.is_permanent(),
+        &[Duration::from_secs(2), Duration::from_secs(8)],
+    )
+    .await
+    .map_err(|error| {
+        if error.is_permanent() {
+            PluginMailError::InvalidMessage
+        } else {
+            PluginMailError::DeliveryFailed
+        }
+    })?;
+
+    Ok(())
+}
+
+async fn retry_delivery<T, E, F>(
+    mut attempt: impl FnMut() -> F,
+    retryable: impl Fn(&E) -> bool,
+    delays: &[Duration],
+) -> Result<T, E>
+where
+    F: Future<Output = Result<T, E>>,
+{
+    for delay in delays {
+        match attempt().await {
+            Err(error) if retryable(&error) => tokio::time::sleep(*delay).await,
+            result => return result,
+        }
+    }
+
+    attempt().await
 }
 
 /// Take Msg object and send it to the mail server
@@ -173,8 +224,46 @@ fn build_message(
 
 #[cfg(test)]
 mod tests {
-    use super::{MailAttachment, Msg, build_message, header, reply_to_mailbox};
+    use super::{
+        Duration, MailAttachment, Msg, build_message, header, reply_to_mailbox, retry_delivery,
+    };
     use crate::db::models::MailTarget;
+
+    #[tokio::test]
+    async fn retries_temporary_delivery_errors_with_a_fixed_limit() {
+        let delays = [Duration::ZERO; 2];
+        let mut attempts = 0;
+        let result = retry_delivery(
+            || {
+                attempts += 1;
+                std::future::ready(if attempts == 2 {
+                    Ok(())
+                } else {
+                    Err("temporary")
+                })
+            },
+            |error| *error == "temporary",
+            &delays,
+        )
+        .await;
+        assert_eq!(result, Ok(()));
+        assert_eq!(attempts, 2);
+
+        for (error, expected_attempts) in [("permanent", 1), ("temporary", 3)] {
+            let mut attempts = 0;
+            let result = retry_delivery(
+                || {
+                    attempts += 1;
+                    std::future::ready(Err::<(), _>(error))
+                },
+                |error| *error == "temporary",
+                &delays,
+            )
+            .await;
+            assert_eq!(result, Err(error));
+            assert_eq!(attempts, expected_attempts);
+        }
+    }
 
     #[test]
     fn renders_multiple_mime_attachments_and_keeps_plain_mail() {
