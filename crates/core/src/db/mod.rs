@@ -5,6 +5,10 @@ use serde_json::Value;
 #[cfg(debug_assertions)]
 use colored::Colorize;
 
+// Cargo checks dependencies for each build profile. SQL formatting is only used in debug builds.
+#[cfg(not(debug_assertions))]
+use sqlformat as _;
+
 mod timestamp;
 pub use timestamp::Timestamp;
 
